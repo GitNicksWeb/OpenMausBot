@@ -1,0 +1,116 @@
+# OpenMausBot — stack para Docker Swarm / Portainer atrás do Traefik (rede `externa`).
+#
+# O servidor OMB só escuta em loopback e em dois sockets Unix no volume `edge`.
+# Um Caddy no mesmo nó lê esses sockets e fica atrás do Traefik, que faz o TLS.
+# (Mesmo desenho de deploy/docker-compose.yml, adaptado para Swarm: sem `build:`,
+#  sem `shm_size`, Caddyfile embutido no comando.)
+#
+# Primeiro acesso:  docker exec -it $(docker ps -qf name=openmausbot_omb) openmausbot pair
+version: "3.8"
+
+services:
+  omb:
+    # Versão fixa: suba a tag de propósito quando quiser atualizar.
+    image: ghcr.io/milind-soni/openmausbot:v0.1.210
+    init: true
+    volumes:
+      - omb_data:/data
+      - omb_edge:/run/openmausbot
+      # equivalente ao shm_size: 512m (Chrome dos bots)
+      - type: tmpfs
+        target: /dev/shm
+        tmpfs:
+          size: 536870912
+    environment:
+      OMB_PORT: "8799"
+      OMB_WEBHOOK_PORT: "8800"
+      OMB_TUNNEL_SOCKET: /run/openmausbot/http.sock
+      OMB_WEBHOOK_SOCKET: /run/openmausbot/hooks.sock
+      OMB_PUBLIC_URL: https://omb.nicksweb.com.br
+      OMB_WEBHOOK_PUBLIC_URL: https://omb.nicksweb.com.br
+      OMB_SERVER_NAME: omb.nicksweb.com.br
+    networks:
+      - omb_interna
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8799/api/health | grep -q openmausbot"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 5
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      resources:
+        limits:
+          memory: 6G
+      restart_policy:
+        condition: any
+
+  caddy:
+    image: caddy:2
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        cat > /etc/caddy/Caddyfile <<'EOF'
+        {
+        	admin off
+        	auto_https off
+        	servers {
+        		# Traefik (rede externa) repassa o X-Forwarded-For do cliente real
+        		trusted_proxies static 10.0.2.0/24
+        	}
+        }
+        :80 {
+        	encode zstd gzip
+        	handle /hooks/* {
+        		reverse_proxy unix//run/openmausbot/hooks.sock
+        	}
+        	handle {
+        		reverse_proxy unix//run/openmausbot/http.sock {
+        			header_up X-Forwarded-Proto https
+        			header_up -Accept-Encoding
+        			flush_interval -1
+        		}
+        	}
+        }
+        EOF
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes:
+      - omb_edge:/run/openmausbot
+    networks:
+      - externa
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+      labels:
+        - traefik.enable=true
+        - traefik.docker.network=externa
+        - traefik.http.routers.openmausbot.rule=Host(`omb.nicksweb.com.br`)
+        - traefik.http.routers.openmausbot.entrypoints=websecure
+        - traefik.http.routers.openmausbot.tls=true
+        - traefik.http.routers.openmausbot.tls.certresolver=le
+        - traefik.http.routers.openmausbot.service=openmausbot
+        - traefik.http.services.openmausbot.loadbalancer.server.port=80
+        - traefik.http.services.openmausbot.loadbalancer.passhostheader=true
+
+volumes:
+  omb_data:
+  # Os dois sockets: em memória, recriados pelo servidor a cada start.
+  omb_edge:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: mode=1777,size=1m
+
+networks:
+  omb_interna:
+    driver: overlay
+  externa:
+    external: true
